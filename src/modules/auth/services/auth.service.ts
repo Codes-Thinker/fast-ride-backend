@@ -1,12 +1,20 @@
-import { Injectable, BadRequestException, UnauthorizedException, ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  UnauthorizedException,
+  NotFoundException,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { QueryFailedError, Repository } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
 import ms from 'ms';
 import { User } from '../../user/entities/user.entity';
 import { SignupDto } from '../dto/signup.dto';
 import { LoginDto } from '../dto/login.dto';
+import { CheckAvailabilityDto } from '../dto/check-availability.dto';
 import { VerifyOtpDto } from '../dto/verify-otp.dto';
 import { ChangePasswordDto } from '../dto/change-password.dto';
 import { ForgotPasswordDto } from '../dto/forgot-password.dto';
@@ -15,6 +23,12 @@ import { ResetPasswordDto } from '../dto/reset-password.dto';
 import { RefreshTokenDto } from '../dto/refresh-token.dto';
 import * as crypto from 'crypto';
 import { EmailService } from './email.service';
+import {
+  buildDuplicateErrors,
+  DuplicateFieldErrors,
+  normalizeEmail,
+  normalizePhone,
+} from '../utils/auth-identity.util';
 
 const REFRESH_TOKEN_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || '30d';
 const REFRESH_TOKEN_SECRET =
@@ -29,18 +43,46 @@ export class AuthService {
     private readonly emailService: EmailService,
   ) {}
 
-  /**
-   * Generate a random 6-digit OTP
-   */
   private generateOTP(): string {
     return Math.floor(100000 + Math.random() * 900000).toString();
   }
 
-  /**
-   * Issue a new access + refresh token pair for a user, persisting a hash of
-   * the refresh token (not the raw value) so it can be verified and revoked
-   * later without storing a usable credential in the database.
-   */
+  private async findUserByEmail(email: string): Promise<User | null> {
+    const normalized = normalizeEmail(email);
+    return this.userRepository
+      .createQueryBuilder('user')
+      .where('LOWER(user.email) = :email', { email: normalized })
+      .getOne();
+  }
+
+  private async findUserByPhone(phone: string): Promise<User | null> {
+    const normalized = normalizePhone(phone);
+    const withoutPlus = normalized.replace(/^\+/, '');
+    return this.userRepository.findOne({
+      where: [{ phone: normalized }, { phone: withoutPlus }, { phone: phone.trim() }],
+    });
+  }
+
+  private throwDuplicateUserData(errors: DuplicateFieldErrors): never {
+    throw new HttpException(
+      {
+        success: false,
+        code: 'DUPLICATE_USER_DATA',
+        message: 'Registration details already exist.',
+        errors,
+      },
+      HttpStatus.CONFLICT,
+    );
+  }
+
+  private isUniqueConstraintError(error: unknown): boolean {
+    if (!(error instanceof QueryFailedError)) {
+      return false;
+    }
+    const driverError = error.driverError as { code?: string } | undefined;
+    return driverError?.code === '23505';
+  }
+
   private async issueTokens(user: User) {
     const payload = { id: user.id, email: user.email };
 
@@ -59,31 +101,64 @@ export class AuthService {
     return { accessToken, refreshToken };
   }
 
-  /**
-   * Sign up a new user
-   */
-  async signup(signupDto: SignupDto) {
-    const { email, phone, password, name, gender } = signupDto;
+  async checkAvailability(dto: CheckAvailabilityDto) {
+    const hasEmail = typeof dto.email === 'string' && dto.email.trim() !== '';
+    const hasPhone = typeof dto.phone === 'string' && dto.phone.trim() !== '';
 
-    // Check if user already exists
-    const existingUser = await this.userRepository.findOne({
-      where: [{ email }, { phone }],
-    });
-
-    if (existingUser) {
-      throw new ConflictException(
-        'User with this email or phone number already exists',
-      );
+    if (!hasEmail && !hasPhone) {
+      throw new BadRequestException('Provide at least an email or phone number to check');
     }
 
-    // Hash password
+    const email = hasEmail ? normalizeEmail(dto.email!) : null;
+    const phone = hasPhone ? normalizePhone(dto.phone!) : null;
+
+    const [emailUser, phoneUser] = await Promise.all([
+      email ? this.findUserByEmail(email) : Promise.resolve(null),
+      phone ? this.findUserByPhone(phone) : Promise.resolve(null),
+    ]);
+
+    const emailAvailable = email ? !emailUser : true;
+    const phoneAvailable = phone ? !phoneUser : true;
+    const errors = buildDuplicateErrors({
+      emailExists: !!email && !emailAvailable,
+      phoneExists: !!phone && !phoneAvailable,
+    });
+
+    return {
+      success: true,
+      data: {
+        email_available: emailAvailable,
+        phone_available: phoneAvailable,
+      },
+      ...(Object.keys(errors).length > 0 ? { errors } : {}),
+    };
+  }
+
+  async signup(signupDto: SignupDto) {
+    const name = signupDto.name.trim();
+    const gender = signupDto.gender;
+    const password = signupDto.password;
+    const email = normalizeEmail(signupDto.email);
+    const phone = normalizePhone(signupDto.phone);
+
+    const [emailUser, phoneUser] = await Promise.all([
+      this.findUserByEmail(email),
+      this.findUserByPhone(phone),
+    ]);
+
+    const duplicateErrors = buildDuplicateErrors({
+      emailExists: !!emailUser,
+      phoneExists: !!phoneUser,
+    });
+
+    if (Object.keys(duplicateErrors).length > 0) {
+      this.throwDuplicateUserData(duplicateErrors);
+    }
+
     const hashedPassword = await bcrypt.hash(password, 10);
-
-    // Generate OTP
     const otp = this.generateOTP();
-    const otp_expires_at = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const otp_expires_at = new Date(Date.now() + 10 * 60 * 1000);
 
-    // Create user
     const user = this.userRepository.create({
       name,
       email,
@@ -96,9 +171,25 @@ export class AuthService {
       is_active: true,
     });
 
-    await this.userRepository.save(user);
+    try {
+      await this.userRepository.save(user);
+    } catch (error) {
+      if (this.isUniqueConstraintError(error)) {
+        const [emailAgain, phoneAgain] = await Promise.all([
+          this.findUserByEmail(email),
+          this.findUserByPhone(phone),
+        ]);
+        const raceErrors = buildDuplicateErrors({
+          emailExists: !!emailAgain,
+          phoneExists: !!phoneAgain,
+        });
+        if (Object.keys(raceErrors).length > 0) {
+          this.throwDuplicateUserData(raceErrors);
+        }
+      }
+      throw error;
+    }
 
-    // Send OTP email
     await this.emailService.sendOtpEmail(email, otp, name);
 
     return {
@@ -112,13 +203,11 @@ export class AuthService {
     };
   }
 
-  /**
-   * Verify OTP
-   */
   async verifyOtp(verifyOtpDto: VerifyOtpDto) {
-    const { email, otp } = verifyOtpDto;
+    const { otp } = verifyOtpDto;
+    const email = normalizeEmail(verifyOtpDto.email);
 
-    const user = await this.userRepository.findOne({ where: { email } });
+    const user = await this.findUserByEmail(email);
 
     if (!user) {
       throw new NotFoundException('User not found');
@@ -136,14 +225,12 @@ export class AuthService {
       throw new BadRequestException('OTP has expired');
     }
 
-    // Verify email
     user.is_email_verified = true;
     user.otp = null as unknown as string;
     user.otp_expires_at = null as unknown as Date;
 
     await this.userRepository.save(user);
 
-    // Generate JWT access + refresh tokens on successful verification
     const { accessToken, refreshToken } = await this.issueTokens(user);
 
     return {
@@ -159,11 +246,8 @@ export class AuthService {
     };
   }
 
-  /**
-   * Resend OTP
-   */
   async resendOtp(email: string) {
-    const user = await this.userRepository.findOne({ where: { email } });
+    const user = await this.findUserByEmail(email);
 
     if (!user) {
       throw new NotFoundException('User not found');
@@ -173,7 +257,6 @@ export class AuthService {
       throw new BadRequestException('Email already verified');
     }
 
-    // Generate new OTP
     const otp = this.generateOTP();
     const otp_expires_at = new Date(Date.now() + 10 * 60 * 1000);
 
@@ -181,43 +264,55 @@ export class AuthService {
     user.otp_expires_at = otp_expires_at;
 
     await this.userRepository.save(user);
-
-    // Send OTP email
-    await this.emailService.sendOtpEmail(email, otp, user.name);
+    await this.emailService.sendOtpEmail(normalizeEmail(email), otp, user.name);
 
     return {
       message: 'OTP resent successfully',
     };
   }
 
-  /**
-   * Login user
-   */
   async login(loginDto: LoginDto) {
-    const { email, password } = loginDto;
+    const email = normalizeEmail(loginDto.email);
+    const { password } = loginDto;
 
-    const user = await this.userRepository.findOne({ where: { email } });
+    const user = await this.findUserByEmail(email);
 
+    // Security policy: do not reveal whether the email is registered.
+    // Never return duplicate-registration errors from login.
     if (!user) {
-      throw new UnauthorizedException('Invalid email or password');
+      throw new UnauthorizedException({
+        success: false,
+        code: 'INVALID_CREDENTIALS',
+        message: 'Invalid email or password',
+      });
     }
 
     if (!user.is_email_verified) {
-      throw new BadRequestException('Please verify your email before logging in');
+      throw new BadRequestException({
+        success: false,
+        code: 'EMAIL_NOT_VERIFIED',
+        message: 'Please verify your email before logging in',
+      });
     }
 
     if (!user.is_active) {
-      throw new BadRequestException('Your account has been deactivated');
+      throw new BadRequestException({
+        success: false,
+        code: 'ACCOUNT_DEACTIVATED',
+        message: 'Your account has been deactivated',
+      });
     }
 
-    // Compare passwords
     const isPasswordValid = await bcrypt.compare(password, user.password);
 
     if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid email or password');
+      throw new UnauthorizedException({
+        success: false,
+        code: 'INVALID_CREDENTIALS',
+        message: 'Invalid email or password',
+      });
     }
 
-    // Generate JWT access + refresh tokens
     const { accessToken, refreshToken } = await this.issueTokens(user);
 
     return {
@@ -238,9 +333,6 @@ export class AuthService {
     };
   }
 
-  /**
-   * Change password
-   */
   async changePassword(userId: string, changePasswordDto: ChangePasswordDto) {
     const { old_password, new_password, confirm_password } = changePasswordDto;
 
@@ -254,14 +346,12 @@ export class AuthService {
       throw new NotFoundException('User not found');
     }
 
-    // Verify old password
     const isOldPasswordValid = await bcrypt.compare(old_password, user.password);
 
     if (!isOldPasswordValid) {
       throw new BadRequestException('Old password is incorrect');
     }
 
-    // Hash new password
     const hashedPassword = await bcrypt.hash(new_password, 10);
 
     user.password = hashedPassword;
@@ -272,27 +362,22 @@ export class AuthService {
     };
   }
 
-  /**
-   * Initiate forgot password flow: generate OTP, save, email it
-   */
   async forgotPassword(forgotDto: ForgotPasswordDto) {
-    const { email } = forgotDto;
+    const email = normalizeEmail(forgotDto.email);
 
-    const user = await this.userRepository.findOne({ where: { email } });
+    const user = await this.findUserByEmail(email);
 
     if (!user) {
       throw new NotFoundException('User not found');
     }
 
     const otp = this.generateOTP();
-    const expires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const expires = new Date(Date.now() + 10 * 60 * 1000);
 
     user.reset_password_token = otp;
     user.reset_password_expires_at = expires;
 
     await this.userRepository.save(user);
-
-    // Send OTP email
     await this.emailService.sendPasswordResetOtpEmail(email, otp, user.name);
 
     return {
@@ -300,16 +385,11 @@ export class AuthService {
     };
   }
 
-  /**
-   * Confirm the forgot-password OTP. On success, swaps it out for a
-   * short-lived opaque reset token — resetPassword() below still consumes
-   * that token, not the OTP itself, so the OTP can't be replayed/brute-forced
-   * against the final step once it's been used.
-   */
   async verifyForgotPasswordOtp(dto: VerifyForgotPasswordOtpDto) {
-    const { email, otp } = dto;
+    const { otp } = dto;
+    const email = normalizeEmail(dto.email);
 
-    const user = await this.userRepository.findOne({ where: { email } });
+    const user = await this.findUserByEmail(email);
 
     if (!user) {
       throw new NotFoundException('User not found');
@@ -324,7 +404,7 @@ export class AuthService {
     }
 
     const resetToken = crypto.randomBytes(32).toString('hex');
-    const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+    const expires = new Date(Date.now() + 15 * 60 * 1000);
 
     user.reset_password_token = resetToken;
     user.reset_password_expires_at = expires;
@@ -337,9 +417,6 @@ export class AuthService {
     };
   }
 
-  /**
-   * Complete password reset using the token issued by verifyForgotPasswordOtp
-   */
   async resetPassword(resetDto: ResetPasswordDto) {
     const { token, new_password, confirm_password } = resetDto;
 
@@ -370,11 +447,6 @@ export class AuthService {
     };
   }
 
-  /**
-   * Exchange a valid, unrevoked refresh token for a new access + refresh
-   * token pair. The old refresh token is rotated out (its hash overwritten)
-   * so it cannot be reused once a new one has been issued.
-   */
   async refreshToken(refreshTokenDto: RefreshTokenDto) {
     const { refresh_token } = refreshTokenDto;
 
@@ -412,10 +484,6 @@ export class AuthService {
     };
   }
 
-  /**
-   * Revoke the stored refresh token so it can no longer be used to mint new
-   * access tokens.
-   */
   async logout(userId: string) {
     await this.userRepository.update(userId, {
       refresh_token: null,
@@ -427,9 +495,6 @@ export class AuthService {
     };
   }
 
-  /**
-   * Get user by ID
-   */
   async getUserById(userId: string) {
     const user = await this.userRepository.findOne({ where: { id: userId } });
 
