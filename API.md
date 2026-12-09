@@ -13,6 +13,44 @@ This document lists server API endpoints, request/response fields, and role requ
 
 ## Auth
 
+### POST /api/auth/check-availability
+- Role: Public
+- Content-Type: `application/json`
+- Body (provide at least one field):
+  - `email` (string, optional) — validated when present
+  - `phone` (string, optional) — E.164 international format when present
+- Action: independently checks whether the email and/or phone are already registered. Does **not** create a user and does **not** expose verification status or other private account details.
+- Response: 200
+  - `success` (boolean) — always `true` for a completed check
+  - `data.email_available` (boolean)
+  - `data.phone_available` (boolean)
+  - `errors` (object, optional) — present only when one or both fields are taken
+    - `email`: `This email address is already registered.`
+    - `phone`: `This phone number is already registered.`
+- Example (both available):
+```json
+{
+  "success": true,
+  "data": {
+    "email_available": true,
+    "phone_available": true
+  }
+}
+```
+- Example (email taken):
+```json
+{
+  "success": true,
+  "data": {
+    "email_available": false,
+    "phone_available": true
+  },
+  "errors": {
+    "email": "This email address is already registered."
+  }
+}
+```
+
 ### POST /api/auth/signup
 - Role: Public
 - Content-Type: `application/json`
@@ -25,6 +63,22 @@ This document lists server API endpoints, request/response fields, and role requ
 - Response: 201
   - `message` (string)
   - `user` { `id`, `name`, `email`, `phone` }
+- Notes:
+  - Email is normalized to lowercase; phone is normalized to E.164 (`+...`) before uniqueness checks and storage.
+  - Email and phone are validated **independently**. There is no generic "email or phone already exists" response.
+  - Signup re-checks uniqueness immediately before insert and maps DB unique-constraint races to the same structured 409.
+- Errors: 409 Conflict when email and/or phone are already registered:
+```json
+{
+  "success": false,
+  "code": "DUPLICATE_USER_DATA",
+  "message": "Registration details already exist.",
+  "errors": {
+    "email": "This email address is already registered."
+  }
+}
+```
+  - `errors` may include `email`, `phone`, or both.
 
 ### POST /api/auth/verify-otp
 - Role: Public
@@ -51,6 +105,10 @@ This document lists server API endpoints, request/response fields, and role requ
   - `password` (string, required)
 - Response: 200
   - `message`, `token` (JWT access token, 24h expiry), `refresh_token` (JWT, 30-day expiry by default — see `POST /api/auth/refresh-token`), `user` summary — includes `id`, `name`, `email`, `phone`, `profile_picture_url`, `is_admin`, `is_driver`, `is_active`, `gender`
+- Errors:
+  - 401 `INVALID_CREDENTIALS` — unknown email or wrong password (same message on purpose; does **not** reveal account existence; never returns duplicate-registration errors)
+  - 400 `EMAIL_NOT_VERIFIED` — account exists but OTP verification is incomplete
+  - 400 `ACCOUNT_DEACTIVATED` — account disabled
 
 ### POST /api/auth/refresh-token
 - Role: Public (requires a valid refresh token, not an access token)

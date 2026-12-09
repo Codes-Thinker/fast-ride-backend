@@ -2,6 +2,7 @@ import { Controller, Post, Body, UseGuards, Request, Get, HttpCode } from '@nest
 import { AuthService } from './services/auth.service';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
+import { CheckAvailabilityDto } from './dto/check-availability.dto';
 import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -13,6 +14,12 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
 @Controller('api/auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
+
+  @Post('check-availability')
+  @HttpCode(200)
+  async checkAvailability(@Body() dto: CheckAvailabilityDto) {
+    return this.authService.checkAvailability(dto);
+  }
 
   @Post('signup')
   @HttpCode(201)
