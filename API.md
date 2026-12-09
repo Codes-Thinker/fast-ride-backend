@@ -7,7 +7,7 @@ This document lists server API endpoints, request/response fields, and role requ
 ## Roles
 - Public: no authentication required (signup, login).
 - Authenticated User: valid JWT required (`Authorization: Bearer <token>`).
-- Admin: authenticated user with `is_admin = true` in the `users` table.
+- Admin: authenticated user with `is_admin = true` in the `users` tables .
 
 ---
 
